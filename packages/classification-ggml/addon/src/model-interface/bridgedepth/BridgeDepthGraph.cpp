@@ -58,7 +58,7 @@ constexpr int64_t PROBE_KERNEL = 3;
 // Tensors the probes in chooseGpuPath create, inputs included: attention 4,
 // linear 3, im2col conv 6, direct conv 3, nmp logits 5. A probe added there
 // adds its tensors here; the probe context aborts when it runs out.
-constexpr size_t PROBE_TENSORS = 4 + 3 + 6 + 3 + 5;
+constexpr size_t PROBE_TENSORS = 4 + 3 + 6 + 3 + 5 + 4 + 7;
 
 using T = ggml_tensor;
 
@@ -101,6 +101,14 @@ struct GpuPath {
   // CUDA sums in F32. Only on the backends of hasTiledConv, and
   // DEPTH_PRIOR_CONV is left out. Takes the place of halfIm2col there.
   bool directConv = false;
+  // Activations that only feed a matmul are stored as F16, as torch autocast
+  // stores them: the MLP hidden layers, and in the alignment attention the
+  // window partitions, q, k, v, the rpe terms and the attention output. Norms,
+  // softmax and the residual stream stay F32, and the attention matmuls
+  // accumulate in F32. Vulkan writes the F16 copy in the matmul epilogue and
+  // reads F16 operands without converting them. Only on Vulkan: elsewhere the
+  // cast is a pass of its own.
+  bool halfActivations = false;
 };
 
 // nn.Linear weights are the 2D tensors named "*.weight" in the converter
@@ -144,6 +152,12 @@ bool hasTiledConv(ggml_backend_t device) {
     return false;
   const std::string_view name(registry);
   return name == "CUDA" || name == "Vulkan";
+}
+
+bool isVulkan(ggml_backend_t device) {
+  const char* registry = ggml_backend_reg_name(
+      ggml_backend_dev_backend_reg(ggml_backend_get_device(device)));
+  return registry != nullptr && std::string_view(registry) == "Vulkan";
 }
 
 // `vitDim` and `vitHeads` are the ViT embedding width and head count.
@@ -217,6 +231,24 @@ GpuPath chooseGpuPath(
       hasTiledConv(device) &&
       supported(ggml_conv_2d_direct(ctx, kernel16, image, 1, 1, 1, 1, 1, 1));
 
+  // linear(): F32 result cast to F16, F16 weight times F16 tokens.
+  T* half = ggml_cast(ctx, f32(vitDim, PROBE_TOKENS), GGML_TYPE_F16);
+  // rpeAttention: F16 copies that convert, F32 attention times F16 values,
+  // F16 sums.
+  T* permuted =
+      ggml_permute(ctx, f32(vitHead, PROBE_TOKENS, vitHeads), 0, 2, 1, 3);
+  T* halfCopy = ggml_cpy(
+      ctx,
+      permuted,
+      ggml_new_tensor(ctx, GGML_TYPE_F16, GGML_MAX_DIMS, permuted->ne));
+  path.halfActivations =
+      isVulkan(device) && supported(half) &&
+      supported(ggml_mul_mat(
+          ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, vitDim, vitDim), half)) &&
+      supported(halfCopy) &&
+      supported(ggml_mul_mat(ctx, f32(vitDim, PROBE_TOKENS), half)) &&
+      supported(ggml_add(ctx, half, half));
+
   // selfNmp(): k repeated over nq, times q broadcast over nk, summed over ne0.
   T* pairs = ggml_repeat_4d(
       ctx,
@@ -246,6 +278,22 @@ T* swapFront(ggml_context* ctx, T* x, int64_t n0, int64_t n1) {
       ctx, ggml_transpose(ctx, ggml_reshape_3d(ctx, x, n0, n1, rest)));
 }
 
+// x copied into a new contiguous tensor of `type`: ggml_cont when the type
+// stays, else one ggml_cpy that converts while it copies.
+T* contAs(ggml_context* ctx, T* x, ggml_type type) {
+  if (x->type == type)
+    return ggml_cont(ctx, x);
+  return ggml_cpy(ctx, x, ggml_new_tensor(ctx, type, GGML_MAX_DIMS, x->ne));
+}
+
+// swapFront that writes `type`.
+T* swapFrontAs(
+    ggml_context* ctx, T* x, int64_t n0, int64_t n1, ggml_type type) {
+  const int64_t rest = ggml_nelements(x) / (n0 * n1);
+  return contAs(
+      ctx, ggml_transpose(ctx, ggml_reshape_3d(ctx, x, n0, n1, rest)), type);
+}
+
 T* toChannelsFirst(ggml_context* ctx, T* x) { // [W,H,C,N] -> [C,W,H,N]
   const int64_t w = x->ne[0], h = x->ne[1], c = x->ne[2], n = x->ne[3];
   return ggml_reshape_4d(ctx, swapFront(ctx, x, w * h, c), c, w, h, n);
@@ -269,7 +317,7 @@ T* layerNorm(ggml_context* ctx, T* x, T* w, T* b, float eps) {
 // reshape is ordered before the MUL_MAT.
 T* linear(
     ggml_context* ctx, T* x, T* w, T* b, bool gelu = false,
-    T* residual = nullptr) {
+    T* residual = nullptr, bool halfOut = false) {
   // Token tensors are often [C, 1 or 2, W, H]: passed as is, ne11 is tiny and
   // Metal runs one mat-vec per (W, H) slice, about 10x slower than one GEMM.
   if (ggml_is_contiguous(x) && x->ne[1] != ggml_nrows(x)) {
@@ -279,6 +327,7 @@ T* linear(
     // ADD that directly follows the MUL_MAT into the matmul.
     x = b ? ggml_add(ctx, x, b) : x;
     x = gelu ? ggml_gelu_erf(ctx, x) : x;
+    x = halfOut ? ggml_cast(ctx, x, GGML_TYPE_F16) : x;
     if (residual && ggml_is_contiguous(residual)) {
       x = ggml_add(
           ctx,
@@ -292,6 +341,7 @@ T* linear(
   x = ggml_mul_mat(ctx, w, x);
   x = b ? ggml_add(ctx, x, b) : x;
   x = gelu ? ggml_gelu_erf(ctx, x) : x;
+  x = halfOut ? ggml_cast(ctx, x, GGML_TYPE_F16) : x;
   return residual ? ggml_add(ctx, residual, x) : x;
 }
 
@@ -303,11 +353,11 @@ T* linear(
 // fuse the two.
 T* linearRows(
     ggml_context* ctx, T* x, T* w, T* b, int64_t c0, int64_t n,
-    std::vector<T*>& early) {
+    std::vector<T*>& early, bool halfOut = false) {
   T* rows = ggml_view_2d(ctx, w, w->ne[0], n, w->nb[1], c0 * w->nb[1]);
   T* bias = ggml_view_1d(ctx, b, n, c0 * b->nb[0]);
   early.push_back(bias);
-  return linear(ctx, x, rows, bias);
+  return linear(ctx, x, rows, bias, false, nullptr, halfOut);
 }
 
 // Zero padding at the start of dim 0 or 1. Metal's PAD only pads at the end
@@ -614,6 +664,11 @@ struct BridgeDepthGraph::Impl {
       ggml_free(wctx);
     if (gctx)
       gguf_free(gctx);
+  }
+
+  // The type activations are stored in between matmuls on the GPU path.
+  ggml_type actType() const {
+    return gpu.halfActivations ? GGML_TYPE_F16 : GGML_TYPE_F32;
   }
 
   T* weight(const std::string& name) const {
@@ -942,7 +997,13 @@ struct BridgeDepthGraph::Impl {
     h = layerNorm(
         ctx, x, weight(p + "norm2.weight"), weight(p + "norm2.bias"), 1e-6f);
     h = linear(
-        ctx, h, weight(p + "mlp.fc1.weight"), weight(p + "mlp.fc1.bias"), true);
+        ctx,
+        h,
+        weight(p + "mlp.fc1.weight"),
+        weight(p + "mlp.fc1.bias"),
+        true,
+        nullptr,
+        gpu.halfActivations);
     h = linear(
         ctx, h, weight(p + "mlp.fc2.weight"), weight(p + "mlp.fc2.bias"));
     return ggml_add(ctx, x, ggml_mul(ctx, h, weight(p + "ls2.gamma")));
@@ -1116,7 +1177,13 @@ struct BridgeDepthGraph::Impl {
         weight(p + "block.2.bias"),
         1e-6f);
     h = linear(
-        ctx, h, weight(p + "block.3.weight"), weight(p + "block.3.bias"), true);
+        ctx,
+        h,
+        weight(p + "block.3.weight"),
+        weight(p + "block.3.bias"),
+        true,
+        nullptr,
+        gpu.halfActivations);
     h = linear(
         ctx, h, weight(p + "block.5.weight"), weight(p + "block.5.bias"));
     T* ls = weight(p + "layer_scale");
@@ -1333,7 +1400,13 @@ struct BridgeDepthGraph::Impl {
     T* h = layerNorm(
         ctx, x, weight(p + "norm2.weight"), weight(p + "norm2.bias"), 1e-6f);
     h = linear(
-        ctx, h, weight(p + "mlp.fc1.weight"), weight(p + "mlp.fc1.bias"), true);
+        ctx,
+        h,
+        weight(p + "mlp.fc1.weight"),
+        weight(p + "mlp.fc1.bias"),
+        true,
+        nullptr,
+        gpu.halfActivations);
     return linear(
         ctx,
         h,
@@ -1521,7 +1594,9 @@ struct BridgeDepthGraph::Impl {
         corr,
         weight(pp + "corr_encoder.0.weight"),
         weight(pp + "corr_encoder.0.bias"),
-        true);
+        true,
+        nullptr,
+        gpu.halfActivations);
     corr = linear(
         ctx,
         corr,
@@ -1640,6 +1715,14 @@ struct BridgeDepthGraph::Impl {
     const int64_t cDim = x->ne[0], nDim = x->ne[1], wPad = x->ne[2],
                   hPad = x->ne[3];
     const int64_t rowLen = cDim * nDim * win, rows = wPad * hPad / win;
+    if (gpu.halfActivations) {
+      // The same row swap as one permute copy that also writes F16: get_rows
+      // always writes F32, and Vulkan copies the permute faster.
+      T* t = ggml_reshape_4d(ctx, x, rowLen, wPad / win, win, hPad / win);
+      t = contAs(ctx, ggml_permute(ctx, t, 0, 2, 1, 3), GGML_TYPE_F16);
+      return ggml_reshape_3d(
+          ctx, t, cDim, nDim * win * win, (wPad / win) * (hPad / win));
+    }
     T* t = ggml_get_rows(
         ctx, ggml_reshape_2d(ctx, x, rowLen, rows), order.partition);
     return ggml_reshape_3d(
@@ -1652,6 +1735,12 @@ struct BridgeDepthGraph::Impl {
       int win, const WindowOrder& order) {
     const int64_t cDim = w->ne[0];
     const int64_t rowLen = cDim * nDim * win, rows = wPad * hPad / win;
+    if (gpu.halfActivations) {
+      // See windowPartition; keeps the type of w.
+      T* t = ggml_reshape_4d(ctx, w, rowLen, win, wPad / win, hPad / win);
+      t = contAs(ctx, ggml_permute(ctx, t, 0, 2, 1, 3), w->type);
+      return ggml_reshape_4d(ctx, t, cDim, nDim, wPad, hPad);
+    }
     T* t = ggml_get_rows(
         ctx, ggml_reshape_2d(ctx, w, rowLen, rows), order.reverse);
     return ggml_reshape_4d(ctx, t, cDim, nDim, wPad, hPad);
@@ -1756,46 +1845,53 @@ struct BridgeDepthGraph::Impl {
     };
     T* qRpe = ggml_reshape_3d(
         ctx,
-        ggml_cont(ctx, ggml_permute(ctx, chunk(0), 0, 3, 2, 1)),
+        contAs(ctx, ggml_permute(ctx, chunk(0), 0, 3, 2, 1), actType()),
         dHead,
         tokQ,
         tokK * nHeads); // [c, i, (j, h)]
     T* kRpe = ggml_reshape_3d(
         ctx,
-        ggml_cont(ctx, ggml_permute(ctx, chunk(1), 0, 3, 1, 2)),
+        contAs(ctx, ggml_permute(ctx, chunk(1), 0, 3, 1, 2), actType()),
         dHead,
         tokK,
         tokQ * nHeads); // [c, j, (i, h)]
     T* vRpe = ggml_reshape_3d(
         ctx,
-        ggml_cont(ctx, ggml_permute(ctx, chunk(2), 1, 2, 0, 3)),
+        contAs(ctx, ggml_permute(ctx, chunk(2), 1, 2, 0, 3), actType()),
         tokK,
         dHead,
         nHeads * tokQ); // [j, c, (h, i)]
 
-    T* attn = ggml_mul_mat(ctx, kh, qh); // [Tk, Tq, Hh, nW]
-    T* qr = ggml_mul_mat(ctx, windowsAsCols(qh), kRpe); // [nW, Tk, (Tq, Hh)]
-    qr = swapFront(ctx, qr, nW, tokK * tokQ * nHeads);  // [(Tk, Tq, Hh), nW]
+    // F16 operands still accumulate in F32 (as torch autocast does).
+    auto matmul = [&](T* a, T* b) {
+      T* r = ggml_mul_mat(ctx, a, b);
+      if (gpu.halfActivations)
+        ggml_mul_mat_set_prec(r, GGML_PREC_F32);
+      return r;
+    };
+    T* attn = matmul(kh, qh);                          // [Tk, Tq, Hh, nW]
+    T* qr = matmul(windowsAsCols(qh), kRpe);           // [nW, Tk, (Tq, Hh)]
+    qr = swapFront(ctx, qr, nW, tokK * tokQ * nHeads); // [(Tk, Tq, Hh), nW]
     attn =
         ggml_add(ctx, attn, ggml_reshape_4d(ctx, qr, tokK, tokQ, nHeads, nW));
-    T* kr = ggml_mul_mat(ctx, windowsAsCols(kh), qRpe); // [nW, Tq, (Tk, Hh)]
-    kr = swapFront(ctx, kr, nW, tokQ * tokK * nHeads);  // [(Tq, Tk, Hh), nW]
-    kr = swapFront(ctx, kr, tokQ, tokK);                // [Tk, Tq, (Hh, nW)]
+    T* kr = matmul(windowsAsCols(kh), qRpe);           // [nW, Tq, (Tk, Hh)]
+    kr = swapFront(ctx, kr, nW, tokQ * tokK * nHeads); // [(Tq, Tk, Hh), nW]
+    kr = swapFront(ctx, kr, tokQ, tokK);               // [Tk, Tq, (Hh, nW)]
     attn =
         ggml_add(ctx, attn, ggml_reshape_4d(ctx, kr, tokK, tokQ, nHeads, nW));
     attn = ggml_soft_max_ext(
         ctx, attn, mask, 1.0f / std::sqrt(static_cast<float>(dHead)), 0.0f);
 
-    T* o = ggml_mul_mat(ctx, attn, vt); // [Tq, Dh, Hh, nW]
-    o = swapFront(ctx, o, tokQ, cDim);  // [C, Tq, nW]
+    T* o = matmul(attn, vt);                        // [Tq, Dh, Hh, nW]
+    o = swapFrontAs(ctx, o, tokQ, cDim, actType()); // [C, Tq, nW]
     T* attnCols = ggml_reshape_3d(
         ctx,
         ggml_cont(ctx, ggml_permute(ctx, attn, 0, 3, 2, 1)),
         tokK,
         nW,
-        nHeads * tokQ);                        // [Tk, nW, (Hh, Tq)]
-    T* vr = ggml_mul_mat(ctx, attnCols, vRpe); // [nW, Dh, (Hh, Tq)]
-    vr = swapFront(ctx, vr, nW, cDim * tokQ);  // [(C, Tq), nW]
+        nHeads * tokQ);                                    // [Tk, nW, (Hh, Tq)]
+    T* vr = matmul(attnCols, vRpe);                        // [nW, Dh, (Hh, Tq)]
+    vr = swapFrontAs(ctx, vr, nW, cDim * tokQ, actType()); // [(C, Tq), nW]
     return ggml_add(ctx, o, ggml_reshape_3d(ctx, vr, cDim, tokQ, nW));
   }
 
@@ -1871,7 +1967,13 @@ struct BridgeDepthGraph::Impl {
     T* h = layerNorm(
         ctx, x, weight(p + "norm2.weight"), weight(p + "norm2.bias"), 1e-6f);
     h = linear(
-        ctx, h, weight(p + "mlp.fc1.weight"), weight(p + "mlp.fc1.bias"), true);
+        ctx,
+        h,
+        weight(p + "mlp.fc1.weight"),
+        weight(p + "mlp.fc1.bias"),
+        true,
+        nullptr,
+        gpu.halfActivations);
     return linear(
         ctx,
         h,
@@ -1950,9 +2052,19 @@ struct BridgeDepthGraph::Impl {
     T* qkvB = weight(p + "attn.qkv.bias");
     T* o = rpeAttention(
         ctx,
-        linearRows(ctx, xw, qkvW, qkvB, 0, cDim, earlyNodes),
-        linearRows(ctx, xw, qkvW, qkvB, cDim, cDim, earlyNodes),
-        linearRows(ctx, xw, qkvW, qkvB, 2 * cDim, cDim, earlyNodes),
+        linearRows(
+            ctx, xw, qkvW, qkvB, 0, cDim, earlyNodes, gpu.halfActivations),
+        linearRows(
+            ctx, xw, qkvW, qkvB, cDim, cDim, earlyNodes, gpu.halfActivations),
+        linearRows(
+            ctx,
+            xw,
+            qkvW,
+            qkvB,
+            2 * cDim,
+            cDim,
+            earlyNodes,
+            gpu.halfActivations),
         weight(p + "attn.relative_position_enc_table"),
         idx,
         mask);
@@ -1965,7 +2077,13 @@ struct BridgeDepthGraph::Impl {
     T* h = layerNorm(
         ctx, x, weight(p + "norm2.weight"), weight(p + "norm2.bias"), 1e-6f);
     h = linear(
-        ctx, h, weight(p + "mlp.fc1.weight"), weight(p + "mlp.fc1.bias"), true);
+        ctx,
+        h,
+        weight(p + "mlp.fc1.weight"),
+        weight(p + "mlp.fc1.bias"),
+        true,
+        nullptr,
+        gpu.halfActivations);
     return linear(
         ctx,
         h,
@@ -2050,7 +2168,9 @@ struct BridgeDepthGraph::Impl {
         feat,
         weight("stereo.ffn.fc1.weight"),
         weight("stereo.ffn.fc1.bias"),
-        true);
+        true,
+        nullptr,
+        gpu.halfActivations);
     e = linear(
         ctx, e, weight("stereo.ffn.fc2.weight"), weight("stereo.ffn.fc2.bias"));
     T* pos = fourierEmbed(ctx, disp, in.freqs, 3.14f / normalizer);

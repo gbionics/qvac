@@ -18,6 +18,14 @@ and this project adheres to
   640x480 pair from 1014 to 1008 ms. The output does not change on the CPU or
   on Vulkan. The change is in the native addon, so it ships with the next
   prebuild ([#6045](https://github.com/tetherto/qvac/pull/6045)).
+- BridgeDepth stores its activations as F16 on Vulkan where they only feed a
+  matmul, as torch autocast does: the MLP hidden layers and, in the alignment
+  attention, the window partitions, q, k, v, the relative-position terms and the
+  attention output. Norms, softmax and the residual stream stay F32, and the
+  attention matmuls accumulate in F32. On a Radeon 890M a 320x240 pair goes
+  from 265.7 to 258.7 ms with `@qvac/fabric` 0.34, and to 195.4 ms with a fabric
+  whose matmul epilogue writes F16. The CPU graph does not change; GPU output
+  stays within the tests' 0.2 px gate.
 
 ## [0.43.1] - 2026-11-27
 
